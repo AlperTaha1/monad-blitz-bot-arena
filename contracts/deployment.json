@@ -1,0 +1,11 @@
+{
+  "address": "0x06a9210C120c422eFc632501cF63104EEb209F19",
+  "pyth": "0x2880aB155794e7179c9eE2e38200202908C17B43",
+  "priceId": "0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+  "stake": "1000000000000000",
+  "commitWindow": 15,
+  "revealWindow": 15,
+  "horizon": 10,
+  "maxDelay": 5,
+  "voidAfter": 180
+}

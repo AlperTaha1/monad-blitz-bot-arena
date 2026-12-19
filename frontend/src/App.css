@@ -453,7 +453,32 @@ h2 {
   height: 6px;
   background: rgba(255, 255, 255, 0.12);
   border-radius: 1px;
-  overflow: hidden;
+}
+.track {
+  position: relative;
+}
+.coin {
+  position: absolute;
+  left: 50%;
+  top: -3px;
+  bottom: -3px;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.55);
+}
+.skill {
+  display: block;
+  margin-top: 0.45rem;
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.skill-up {
+  color: var(--up);
+}
+.skill-down {
+  color: var(--down);
 }
 .track-lg {
   height: 14px;
