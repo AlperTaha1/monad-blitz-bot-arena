@@ -1,0 +1,6 @@
+node_modules/
+.env
+contracts/hardhat.config.js
+contracts/artifacts/
+contracts/cache/
+frontend/dist/
