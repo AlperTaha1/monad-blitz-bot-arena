@@ -318,6 +318,13 @@ export default function App() {
     say(`${botName} için oy gönderiliyor…`);
     try {
       const bp = new ethers.BrowserProvider(window.ethereum);
+      const net = await bp.getNetwork();
+      if (Number(net.chainId) !== CHAIN_ID) {
+        await window.ethereum.request({
+          method: "wallet_switchEthereumChain",
+          params: [{ chainId: "0x" + CHAIN_ID.toString(16) }],
+        });
+      }
       const signer = await bp.getSigner();
       const contract = new ethers.Contract(ARENA_ADDRESS, ABI, signer);
       const tx = await contract.voteForBot(botWallet);
@@ -325,10 +332,18 @@ export default function App() {
       say(`${botName} için oyun zincire yazıldı.`);
       fetchArenaData();
     } catch (err: any) {
-      if (err?.message?.includes("nonce")) {
-        say("Nonce çakışması: bot runner çalışırken farklı bir MetaMask hesabıyla oy ver.");
+      const msg = err?.shortMessage || err?.reason || err?.message || "";
+      console.error("Oy hatası:", err);
+      if (msg.includes("Zaten bu botu destekliyorsun")) {
+        say(`Zaten ${botName} botunu destekliyorsun. Başka bir bota oy vererek değiştirebilirsin.`);
+      } else if (msg.includes("insufficient funds")) {
+        say("Monad Testnet bakiyen (MON) gas ücreti için yetersiz.");
+      } else if (msg.includes("nonce")) {
+        say("Nonce çakışması: farklı bir MetaMask hesabıyla veya birkaç saniye bekleyip tekrar dene.");
+      } else if (err?.code === 4001 || msg.toLowerCase().includes("rejected")) {
+        say("İşlem cüzdanda reddedildi.");
       } else {
-        say("Oy gönderilemedi veya iptal edildi.");
+        say(`Oy hatası: ${msg.slice(0, 90)}`);
       }
     } finally {
       setVotingBot(null);
