@@ -363,12 +363,6 @@ export default function App() {
       <div className="grain" aria-hidden="true" />
 
       <main className="wrap">
-        <div className="meta">
-          <span>Monad Blitz · Kayseri</span>
-          <span className="meta-mid">Co-hosted with EarfDAO</span>
-          <span>19.12.2026</span>
-        </div>
-
         <header className="hero">
           <div className="hero-text">
             <p className="kicker">
