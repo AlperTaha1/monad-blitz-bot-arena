@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { ethers } from "ethers";
 import "./App.css";
 
@@ -19,56 +19,176 @@ interface Bot {
 }
 
 interface TxFeedItem {
+  key: string;
   txHash: string;
   roundId: number;
   botWallet: string;
   prediction: "UP" | "DOWN";
   timestamp: number;
+  blockNumber: number;
+  logIndex: number;
 }
 
 const ARENA_ADDRESS = "0xFC5f5C1160db89Ef5a467f46D6591A125F7d9111";
 const RPC_URL = "https://testnet-rpc.monad.xyz";
 const EXPLORER = "https://testnet.monadvision.com";
+const CHAIN_ID = 10143;
 
 const ABI = [
   "function currentRoundId() view returns (uint256)",
   "function getAllBots() view returns (tuple(string name, string strategy, address wallet, int256 score, uint256 wins, uint256 totalRounds, uint256 fanVotes, bool exists)[])",
   "function voteForBot(address _botWallet)",
-  "event PredictionSubmitted(uint256 indexed roundId, address indexed bot, uint8 prediction, uint256 timestamp)"
+  "event PredictionSubmitted(uint256 indexed roundId, address indexed bot, uint8 prediction, uint256 timestamp)",
 ];
+
+// Provider ve kontrat BİR KERE oluşturulur (eskiden her 3 sn'de yeniden yaratılıyordu)
+const network = ethers.Network.from(CHAIN_ID);
+const provider = new ethers.JsonRpcProvider(RPC_URL, network, {
+  staticNetwork: network,
+});
+const readContract = new ethers.Contract(ARENA_ADDRESS, ABI, provider);
+
+const FEED_SIZE = 8;
+const MAX_SCAN_BLOCKS = 4000; // ilk yüklemede en fazla bu kadar geriye bak
+const MAX_CATCHUP_BLOCKS = 1000;
+let logChunk = 100; // Monad RPC getLogs aralığını sınırlıyor; hata olursa otomatik küçülür
+
+// Bir tur = 3 ardışık zincir adımı: turu aç -> botlar tahmin eder -> turu kapat
+const ROUND_STEPS = 3;
+const ETH_BLOCK_SEC = 12;
+
+const short = (a: string, h = 6, t = 4) => `${a.slice(0, h)}…${a.slice(-t)}`;
+
+async function queryRange(from: number, to: number) {
+  const filter = readContract.filters.PredictionSubmitted();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await readContract.queryFilter(filter, from, to);
+    } catch (e) {
+      if (logChunk <= 10) throw e;
+      logChunk = Math.max(10, Math.floor(logChunk / 2));
+      // aralığı yeni chunk boyutuna göre daralt
+      from = Math.max(from, to - logChunk + 1);
+    }
+  }
+  throw new Error("getLogs başarısız");
+}
 
 export default function App() {
   const [bots, setBots] = useState<Bot[]>([]);
-  const [allBotsMap, setAllBotsMap] = useState<Record<string, string>>({});
+  const [botsLoaded, setBotsLoaded] = useState(false);
+  const [nameMap, setNameMap] = useState<Record<string, string>>({});
   const [feed, setFeed] = useState<TxFeedItem[]>([]);
+  const [feedState, setFeedState] = useState<"loading" | "ready" | "error">("loading");
   const [roundId, setRoundId] = useState<number>(0);
   const [ethPrice, setEthPrice] = useState<string | null>(null);
   const [account, setAccount] = useState<string | null>(null);
-  const [status, setStatus] = useState<string>("");
+  const [toast, setToast] = useState<string>("");
   const [votingBot, setVotingBot] = useState<string | null>(null);
   const [lastUpdate, setLastUpdate] = useState<string>("");
-  const [realRoundSpeed, setRealRoundSpeed] = useState<number | null>(null);
-  const [rpcFetchTimeMs, setRpcFetchTimeMs] = useState<number | null>(null);
+  const [rpcMs, setRpcMs] = useState<number | null>(null);
+  const [blockTime, setBlockTime] = useState<number | null>(null);
+
+  const busy = useRef(false);
+  const lastBlock = useRef<number | null>(null);
+  const feedRef = useRef<TxFeedItem[]>([]);
+  const pollCount = useRef(0);
+  const toastTimer = useRef<number | undefined>(undefined);
+
+  const say = useCallback((msg: string) => {
+    setToast(msg);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(""), 6000);
+  }, []);
+
+  const toItem = (ev: any): TxFeedItem => ({
+    key: `${ev.transactionHash}-${ev.index}`,
+    txHash: ev.transactionHash,
+    roundId: Number(ev.args[0]),
+    botWallet: ev.args[1],
+    prediction: Number(ev.args[2]) === 1 ? "UP" : "DOWN",
+    timestamp: Number(ev.args[3]),
+    blockNumber: ev.blockNumber,
+    logIndex: ev.index,
+  });
+
+  const mergeFeed = (incoming: TxFeedItem[]) => {
+    const map = new Map<string, TxFeedItem>();
+    for (const it of [...incoming, ...feedRef.current]) map.set(it.key, it);
+    feedRef.current = Array.from(map.values())
+      .sort((a, b) => b.blockNumber - a.blockNumber || b.logIndex - a.logIndex)
+      .slice(0, FEED_SIZE);
+    setFeed(feedRef.current);
+  };
+
+  const updateFeed = useCallback(async (latest: number) => {
+    try {
+      if (lastBlock.current === null) {
+        // İlk yükleme: yeniden eskiye doğru parça parça tara, yeterli event bulununca dur
+        let to = latest;
+        const found: TxFeedItem[] = [];
+        while (to > latest - MAX_SCAN_BLOCKS && found.length < FEED_SIZE) {
+          const from = Math.max(0, to - logChunk + 1);
+          const evs = await queryRange(from, to);
+          found.push(...evs.map(toItem));
+          to = from - 1;
+          if (to < 0) break;
+        }
+        lastBlock.current = latest;
+        mergeFeed(found);
+      } else {
+        // Sonraki turlar: sadece yeni blokları tara (tek küçük istek)
+        let from = lastBlock.current + 1;
+        if (from > latest) return;
+        if (latest - from > MAX_CATCHUP_BLOCKS) from = latest - MAX_CATCHUP_BLOCKS;
+        const found: TxFeedItem[] = [];
+        while (from <= latest) {
+          const to = Math.min(latest, from + logChunk - 1);
+          const evs = await queryRange(from, to);
+          found.push(...evs.map(toItem));
+          from = to + 1;
+        }
+        lastBlock.current = latest;
+        if (found.length) mergeFeed(found);
+      }
+      setFeedState("ready");
+    } catch (err) {
+      console.error("Feed hatası:", err);
+      setFeedState((s) => (s === "ready" ? s : "error"));
+    }
+  }, []);
+
+  const measureBlockTime = useCallback(async (latest: number) => {
+    try {
+      const span = 200;
+      const [a, b] = await Promise.all([
+        provider.getBlock(latest),
+        provider.getBlock(latest - span),
+      ]);
+      if (a && b && a.timestamp > b.timestamp) {
+        setBlockTime((a.timestamp - b.timestamp) / span);
+      }
+    } catch {
+      /* sessiz geç */
+    }
+  }, []);
 
   const fetchArenaData = useCallback(async () => {
+    if (busy.current) return; // üst üste binen istekleri engelle
+    busy.current = true;
     try {
-      const tStart = performance.now();
-      const provider = new ethers.JsonRpcProvider(RPC_URL);
-      const contract = new ethers.Contract(ARENA_ADDRESS, ABI, provider);
-
-      const [rId, botData, latestBlock] = await Promise.all([
-        contract.currentRoundId(),
-        contract.getAllBots(),
+      const t0 = performance.now();
+      const [rId, botData, latest] = await Promise.all([
+        readContract.currentRoundId(),
+        readContract.getAllBots(),
         provider.getBlockNumber(),
       ]);
-
-      setRpcFetchTimeMs(Math.round(performance.now() - tStart));
+      setRpcMs(Math.round(performance.now() - t0));
       setRoundId(Number(rId));
 
-      // Tx Feed'de bot isimlerini eşleştirmek için tüm adresleri tut
-      const nameMap: Record<string, string> = {};
-      const allFormatted: Bot[] = botData.map((b: any) => {
-        nameMap[b.wallet.toLowerCase()] = b.name;
+      const names: Record<string, string> = {};
+      const all: Bot[] = botData.map((b: any) => {
+        names[b.wallet.toLowerCase()] = b.name;
         return {
           name: b.name,
           strategy: b.strategy,
@@ -79,121 +199,68 @@ export default function App() {
           fanVotes: Number(b.fanVotes),
         };
       });
-      setAllBotsMap(nameMap);
+      setNameMap(names);
 
-      // ÇÖZÜM 1: Aynı isimdeki eski test botlarını temizle!
-      // Her bot isminden sadece EN ÇOK TUR OYNAMIŞ (veya en yüksek skorlu) 1 tanesini göster.
-      const uniqueByName = new Map<string, Bot>();
-      for (const bot of allFormatted) {
-        const existing = uniqueByName.get(bot.name);
+      // Aynı isimli eski test botlarını ele: her isimden en çok tur oynayanı göster
+      const unique = new Map<string, Bot>();
+      for (const bot of all) {
+        const ex = unique.get(bot.name);
         if (
-          !existing ||
-          bot.totalRounds > existing.totalRounds ||
-          (bot.totalRounds === existing.totalRounds && bot.score > existing.score)
+          !ex ||
+          bot.totalRounds > ex.totalRounds ||
+          (bot.totalRounds === ex.totalRounds && bot.score > ex.score)
         ) {
-          uniqueByName.set(bot.name, bot);
+          unique.set(bot.name, bot);
         }
       }
-
-      const cleanBots = Array.from(uniqueByName.values()).sort(
-        (a, b) => b.score - a.score
-      );
-      setBots(cleanBots);
+      setBots(Array.from(unique.values()).sort((a, b) => b.score - a.score));
+      setBotsLoaded(true);
       setLastUpdate(new Date().toLocaleTimeString("tr-TR"));
 
-      // ÇÖZÜM 2: Gerçek PredictionSubmitted eventlerini çek (daha geniş aralık + fallback)
-      let events: any[] = [];
-      const ranges = [5000, 2000, 500];
-      for (const range of ranges) {
-        try {
-          const fromBlock = Math.max(0, latestBlock - range);
-          events = await contract.queryFilter(
-            contract.filters.PredictionSubmitted(),
-            fromBlock,
-            latestBlock
-          );
-          if (events.length > 0) break;
-        } catch {
-          // RPC aralık sınırı verirse bir sonraki daha küçük aralığı dene
-        }
-      }
+      await updateFeed(latest);
 
-      const recentFeed: TxFeedItem[] = events
-        .slice(-12)
-        .reverse()
-        .map((ev: any) => ({
-          txHash: ev.transactionHash,
-          roundId: Number(ev.args[0]),
-          botWallet: ev.args[1],
-          prediction: Number(ev.args[2]) === 1 ? "UP" : "DOWN",
-          timestamp: Number(ev.args[3]),
-        }));
-
-      setFeed(recentFeed);
-
-      // ÇÖZÜM 3: Gerçek tur süresini (on-chain timestamp farkından) hesapla
-      if (recentFeed.length >= 2) {
-        const roundTimes = new Map<number, number[]>();
-        for (const item of recentFeed) {
-          if (!roundTimes.has(item.roundId)) roundTimes.set(item.roundId, []);
-          roundTimes.get(item.roundId)!.push(item.timestamp);
-        }
-        const sortedRounds = Array.from(roundTimes.entries()).sort(
-          (a, b) => b[0] - a[0]
-        );
-        if (sortedRounds.length >= 2) {
-          const tNew = Math.max(...sortedRounds[0][1]);
-          const tPrev = Math.max(...sortedRounds[1][1]);
-          const diff = tNew - tPrev;
-          if (diff > 0 && diff < 120) {
-            setRealRoundSpeed(diff);
-          }
-        }
-      }
+      if (pollCount.current % 10 === 0) measureBlockTime(latest);
+      pollCount.current++;
     } catch (err) {
       console.error("Veri çekme hatası:", err);
+    } finally {
+      busy.current = false;
     }
-  }, []);
+  }, [updateFeed, measureBlockTime]);
 
   const fetchPrice = useCallback(async () => {
     try {
-      const res = await fetch(
-        "https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT"
-      );
+      const res = await fetch("https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT");
       const data = await res.json();
       setEthPrice(parseFloat(data.price).toFixed(2));
     } catch {
-      // Sessiz geç
+      /* sessiz geç */
     }
   }, []);
 
   useEffect(() => {
     fetchArenaData();
     fetchPrice();
-    const timer = setInterval(() => {
+    const timer = window.setInterval(() => {
       fetchArenaData();
       fetchPrice();
     }, 3000);
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, [fetchArenaData, fetchPrice]);
 
-  const getBotName = (wallet: string) => {
-    return allBotsMap[wallet.toLowerCase()] || `${wallet.slice(0, 6)}...`;
-  };
+  const getBotName = (wallet: string) => nameMap[wallet.toLowerCase()] || short(wallet, 6, 4);
 
   const connectWallet = async () => {
     if (!window.ethereum) {
-      setStatus("MetaMask yüklü değil! Lütfen Chrome'da MetaMask ile aç.");
+      say("MetaMask bulunamadı. Cüzdan yüklü bir tarayıcıda aç.");
       return;
     }
     try {
-      const accounts = await window.ethereum.request({
-        method: "eth_requestAccounts",
-      });
+      const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
       try {
         await window.ethereum.request({
           method: "wallet_switchEthereumChain",
-          params: [{ chainId: "0x279f" }],
+          params: [{ chainId: "0x" + CHAIN_ID.toString(16) }],
         });
       } catch (switchErr: any) {
         if (switchErr?.code === 4902) {
@@ -201,7 +268,7 @@ export default function App() {
             method: "wallet_addEthereumChain",
             params: [
               {
-                chainId: "0x279f",
+                chainId: "0x" + CHAIN_ID.toString(16),
                 chainName: "Monad Testnet",
                 rpcUrls: [RPC_URL],
                 nativeCurrency: { name: "MON", symbol: "MON", decimals: 18 },
@@ -212,9 +279,9 @@ export default function App() {
         }
       }
       setAccount(accounts[0]);
-      setStatus("Cüzdan bağlandı! Favori botuna oy verebilirsin.");
+      say("Cüzdan bağlandı. Favori botuna oy verebilirsin.");
     } catch {
-      setStatus("Bağlantı reddedildi.");
+      say("Bağlantı reddedildi.");
     }
   };
 
@@ -224,225 +291,271 @@ export default function App() {
       return;
     }
     setVotingBot(botWallet);
-    setStatus(`${botName} için Monad Testnet'e oy gönderiliyor...`);
+    say(`${botName} için oy gönderiliyor…`);
     try {
-      const provider = new ethers.BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
+      const bp = new ethers.BrowserProvider(window.ethereum);
+      const signer = await bp.getSigner();
       const contract = new ethers.Contract(ARENA_ADDRESS, ABI, signer);
       const tx = await contract.voteForBot(botWallet);
       await tx.wait();
-      setStatus(`Başarılı! ${botName} için oyun zincire yazıldı.`);
+      say(`${botName} için oyun zincire yazıldı.`);
       fetchArenaData();
     } catch (err: any) {
       if (err?.message?.includes("nonce")) {
-        setStatus("Nonce çakışması: Bot runner aktifken farklı bir MetaMask hesabıyla oy ver.");
+        say("Nonce çakışması: bot runner çalışırken farklı bir MetaMask hesabıyla oy ver.");
       } else {
-        setStatus("Oy gönderilemedi veya iptal edildi.");
+        say("Oy gönderilemedi veya iptal edildi.");
       }
     } finally {
       setVotingBot(null);
     }
   };
 
-  const monadSeconds = realRoundSpeed ?? 4;
-  const ethSeconds = 48; // 4 blok × 12 sn
-  const monadPercent = Math.min(100, Math.max(8, Math.round((monadSeconds / ethSeconds) * 100)));
-  const speedup = Math.max(1, Math.round(ethSeconds / monadSeconds));
+  // ---- Hız kıyası: ölçülen blok süresine dayalı ----
+  const ethTotal = ROUND_STEPS * ETH_BLOCK_SEC;
+  const monadTotal = blockTime !== null ? ROUND_STEPS * blockTime : null;
+  const speedup = blockTime !== null ? Math.max(1, Math.round(ETH_BLOCK_SEC / blockTime)) : null;
+  const monadPct = monadTotal !== null ? Math.max(2, (monadTotal / ethTotal) * 100) : 3;
 
   return (
-    <div className="container">
-      <header className="header">
-        <div>
-          <div className="badge">MONAD TESTNET • LIVE ON-CHAIN</div>
-          <h1>BOT ARENA</h1>
-          <p className="subtitle">
-            {bots.length || 5} otonom strateji botu, ETH/USDT fiyat hareketlerini Monad hızında
-            gerçek zamanlı tahmin ediyor.
-          </p>
+    <div className="page">
+      <div className="bg" aria-hidden="true" />
+      <div className="grain" aria-hidden="true" />
+
+      <main className="wrap">
+        <div className="meta">
+          <span>Monad Blitz · Kayseri</span>
+          <span className="meta-mid">Co-hosted with EarfDAO</span>
+          <span>19.12.2026</span>
         </div>
-        <div className="wallet-area">
-          {account ? (
-            <div className="connected-pill">
-              <span className="dot"></span>
-              {account.slice(0, 6)}...{account.slice(-4)}
+
+        <header className="hero">
+          <div className="hero-text">
+            <p className="kicker">
+              <span className="live-dot" /> Monad Testnet · canlı, zincir üstü
+            </p>
+            <h1>
+              Bot
+              <br />
+              Arena
+            </h1>
+            <p className="lead">
+              {bots.length || 5} otonom strateji botu ETH/USDT hareketini tahmin ediyor. Her tahmin
+              Monad üzerinde gerçek bir işlem.
+            </p>
+          </div>
+
+          <div className="wallet">
+            {account ? (
+              <div className="pill">
+                <span className="live-dot" />
+                {short(account)}
+              </div>
+            ) : (
+              <button className="btn btn-solid" onClick={connectWallet}>
+                Cüzdan bağla
+              </button>
+            )}
+          </div>
+        </header>
+
+        <section className="stats" aria-label="Canlı veriler">
+          <div className="stat">
+            <span className="lbl">ETH / USDT</span>
+            <span className="num num-accent">{ethPrice ? `$${ethPrice}` : "—"}</span>
+          </div>
+          <div className="stat">
+            <span className="lbl">Aktif tur</span>
+            <span className="num">#{roundId || "—"}</span>
+          </div>
+          <div className="stat">
+            <span className="lbl">Kontrat</span>
+            <a
+              className="num num-link"
+              href={`${EXPLORER}/address/${ARENA_ADDRESS}`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {short(ARENA_ADDRESS)} ↗
+            </a>
+          </div>
+          <div className="stat">
+            <span className="lbl">RPC yanıtı</span>
+            <span className="num">
+              {rpcMs !== null ? `${rpcMs} ms` : "—"}
+              <small>{lastUpdate || "--:--:--"}</small>
+            </span>
+          </div>
+        </section>
+
+        <section className="block" aria-label="Liderlik tablosu">
+          <div className="block-head">
+            <h2>Liderlik</h2>
+            <span className="tag">Skora göre</span>
+          </div>
+
+          <div className="board">
+            {!botsLoaded
+              ? Array.from({ length: 5 }).map((_, i) => <div key={i} className="row skeleton" />)
+              : bots.map((bot, idx) => {
+                  const winRate =
+                    bot.totalRounds > 0 ? Math.round((bot.wins / bot.totalRounds) * 100) : 0;
+                  return (
+                    <article key={bot.wallet} className={`row ${idx === 0 ? "first" : ""}`}>
+                      <div className="rank">{String(idx + 1).padStart(2, "0")}</div>
+
+                      <div className="who">
+                        <h3>{bot.name}</h3>
+                        <p>
+                          {bot.strategy}
+                          <span className="dotsep">·</span>
+                          <a
+                            href={`${EXPLORER}/address/${bot.wallet}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {short(bot.wallet)} ↗
+                          </a>
+                        </p>
+                      </div>
+
+                      <div className="rate">
+                        <div className="rate-top">
+                          <span className="lbl">Kazanma</span>
+                          <span className="val">
+                            {bot.wins}/{bot.totalRounds} · %{winRate}
+                          </span>
+                        </div>
+                        <div className="track">
+                          <div className="fill" style={{ width: `${winRate}%` }} />
+                        </div>
+                      </div>
+
+                      <div className="cell">
+                        <span className="lbl">Skor</span>
+                        <span className="val">{bot.score}</span>
+                      </div>
+
+                      <div className="cell">
+                        <span className="lbl">Oy</span>
+                        <span className="val">{bot.fanVotes}</span>
+                      </div>
+
+                      <button
+                        className="btn btn-line act"
+                        disabled={votingBot === bot.wallet}
+                        onClick={() => handleVote(bot.wallet, bot.name)}
+                      >
+                        {votingBot === bot.wallet ? "Onaylanıyor…" : "Destekle +1"}
+                      </button>
+                    </article>
+                  );
+                })}
+          </div>
+        </section>
+
+        <section className="block" aria-label="Hız kıyaslaması">
+          <div className="block-head">
+            <h2>Monad vs Ethereum</h2>
+            <span className="tag tag-hot">
+              {speedup !== null ? `~${speedup}× daha hızlı` : "Ölçülüyor…"}
+            </span>
+          </div>
+
+          <div className="speed">
+            <div className="speed-big">
+              <span className="big-num">{speedup !== null ? `${speedup}×` : "—"}</span>
+              <span className="big-cap">
+                {blockTime !== null
+                  ? `Ölçülen blok süresi: ${(blockTime * 1000).toFixed(0)} ms`
+                  : "Blok süresi ölçülüyor…"}
+              </span>
             </div>
-          ) : (
-            <button className="connect-btn" onClick={connectWallet}>
-              Cüzdan Bağla
-            </button>
-          )}
-        </div>
-      </header>
 
-      <section className="stats-row">
-        <div className="stat-card">
-          <span className="stat-label">CANLI ETH/USDT</span>
-          <span className="stat-value price">
-            {ethPrice ? `$${ethPrice}` : "Yükleniyor..."}
-          </span>
-        </div>
-        <div className="stat-card">
-          <span className="stat-label">AKTİF TUR</span>
-          <span className="stat-value">#{roundId}</span>
-        </div>
-        <div className="stat-card">
-          <span className="stat-label">KONTRAT</span>
-          <a
-            href={`${EXPLORER}/address/${ARENA_ADDRESS}`}
-            target="_blank"
-            rel="noreferrer"
-            className="stat-link"
-          >
-            {ARENA_ADDRESS.slice(0, 6)}...{ARENA_ADDRESS.slice(-4)} ↗
-          </a>
-        </div>
-        <div className="stat-card">
-          <span className="stat-label">RPC YANIT / GÜNCELLEME</span>
-          <span className="stat-value small">
-            {rpcFetchTimeMs ? `${rpcFetchTimeMs} ms` : "--"} • {lastUpdate || "--:--"}
-          </span>
-        </div>
-      </section>
+            <div className="bars">
+              <div className="bar-item">
+                <div className="bar-top">
+                  <span>Monad Testnet</span>
+                  <span className="t-monad">
+                    {monadTotal !== null ? `${monadTotal.toFixed(1)} sn` : "—"}
+                  </span>
+                </div>
+                <div className="track track-lg">
+                  <div className="fill fill-monad" style={{ width: `${monadPct}%` }} />
+                </div>
+              </div>
 
-      {status && <div className="status-banner">{status}</div>}
+              <div className="bar-item">
+                <div className="bar-top">
+                  <span>Ethereum Mainnet</span>
+                  <span className="t-eth">{ethTotal} sn</span>
+                </div>
+                <div className="track track-lg">
+                  <div className="fill fill-eth" style={{ width: "100%" }} />
+                </div>
+              </div>
 
-      {/* Liderlik Tablosu (Artık Sadece Benzersiz 5 Bot!) */}
-      <section className="bots-grid">
-        {bots.length === 0 ? (
-          <div className="empty">Monad Testnet'ten bot verileri yükleniyor...</div>
-        ) : (
-          bots.map((bot, idx) => {
-            const winRate =
-              bot.totalRounds > 0
-                ? Math.round((bot.wins / bot.totalRounds) * 100)
-                : 0;
-            return (
-              <div
-                key={bot.wallet}
-                className={`bot-card ${idx === 0 ? "leader" : ""}`}
-              >
-                <div className="bot-top">
-                  <span className="rank">#{idx + 1}</span>
+              <p className="note">
+                Bir tur 3 ardışık adımdır: turu aç, botlar tahmin et, turu kapat. Her adım en az bir
+                blok bekler. Monad değeri RPC&apos;den canlı ölçülen blok süresinden, Ethereum
+                değeri 12 sn blok süresinden hesaplanır (alt sınır). Runner&apos;daki 6 sn&apos;lik
+                fiyat bekleme süresi dahil değildir.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section className="block" aria-label="Canlı işlem akışı">
+          <div className="block-head">
+            <h2>Canlı işlem akışı</h2>
+            <span className="tag">
+              <span className="live-dot" /> On-chain eventler
+            </span>
+          </div>
+
+          <div className="feed">
+            {feed.length > 0 ? (
+              feed.map((item) => (
+                <div key={item.key} className="feed-row">
+                  <span className="f-round">Tur #{item.roundId}</span>
+                  <span className="f-bot">{getBotName(item.botWallet)}</span>
+                  <span className={`f-pred ${item.prediction === "UP" ? "up" : "down"}`}>
+                    {item.prediction === "UP" ? "▲ UP" : "▼ DOWN"}
+                  </span>
+                  <span className="f-time">
+                    {new Date(item.timestamp * 1000).toLocaleTimeString("tr-TR")}
+                  </span>
                   <a
-                    href={`${EXPLORER}/address/${bot.wallet}`}
+                    className="f-tx"
+                    href={`${EXPLORER}/tx/${item.txHash}`}
                     target="_blank"
                     rel="noreferrer"
-                    className="bot-addr"
                   >
-                    {bot.wallet.slice(0, 6)}...{bot.wallet.slice(-4)} ↗
+                    {short(item.txHash, 8, 6)} ↗
                   </a>
                 </div>
-                <h2>{bot.name}</h2>
-                <p className="strategy">{bot.strategy}</p>
-
-                <div className="metrics">
-                  <div>
-                    <span className="m-label">SKOR</span>
-                    <span className="m-val score">{bot.score}</span>
-                  </div>
-                  <div>
-                    <span className="m-label">KAZANMA</span>
-                    <span className="m-val">
-                      {bot.wins}/{bot.totalRounds} ({winRate}%)
-                    </span>
-                  </div>
-                  <div>
-                    <span className="m-label">OY</span>
-                    <span className="m-val votes">{bot.fanVotes}</span>
-                  </div>
-                </div>
-
-                <button
-                  className="vote-btn"
-                  disabled={votingBot === bot.wallet}
-                  onClick={() => handleVote(bot.wallet, bot.name)}
-                >
-                  {votingBot === bot.wallet
-                    ? "Onaylanıyor..."
-                    : "Destekle (+1 On-Chain Oy)"}
-                </button>
+              ))
+            ) : (
+              <div className="feed-empty">
+                {feedState === "loading" && "Son bloklar taranıyor…"}
+                {feedState === "ready" &&
+                  "Taranan aralıkta event yok. Bot runner (runBots.js) çalışmıyor olabilir."}
+                {feedState === "error" &&
+                  "Eventler okunamadı. RPC getLogs sınırına takılmış olabilir; sayfayı yenile."}
               </div>
-            );
-          })
-        )}
-      </section>
+            )}
+          </div>
+        </section>
 
-      {/* Gerçek Ölçümlü Monad vs Ethereum Hız Kıyaslama Barı */}
-      <section className="panel speed-panel">
-        <div className="panel-header">
-          <h3>⚡ Gerçek Zincir Üstü Tur Süresi: Monad vs Ethereum</h3>
-          <span className="speed-tag">
-            {realRoundSpeed ? `Gerçek Ölçüm: ~${speedup}x Daha Hızlı` : `~${speedup}x Daha Hızlı`}
-          </span>
-        </div>
-        <div className="speed-bars">
-          <div className="bar-group">
-            <div className="bar-label">
-              <span>
-                Monad Testnet {realRoundSpeed ? "(Son İki Turdan Canlı Ölçüldü)" : "(Hedef Döngü)"}
-              </span>
-              <span className="bar-time monad">{monadSeconds} sn</span>
-            </div>
-            <div className="bar-track">
-              <div className="bar-fill monad-fill" style={{ width: `${monadPercent}%` }}></div>
-            </div>
-          </div>
-          <div className="bar-group">
-            <div className="bar-label">
-              <span>Ethereum Mainnet (Teorik: 12 sn/blok × 4 ardışık işlem)</span>
-              <span className="bar-time eth">~{ethSeconds} sn</span>
-            </div>
-            <div className="bar-track">
-              <div className="bar-fill eth-fill" style={{ width: "100%" }}></div>
-            </div>
-          </div>
-        </div>
-      </section>
+        <footer className="foot">
+          <span>Monad Testnet · Chain ID {CHAIN_ID}</span>
+          <span>Veri her 3 sn&apos;de doğrudan zincirden okunur</span>
+        </footer>
+      </main>
 
-      {/* Canlı İşlem Akışı (Tx Feed) */}
-      <section className="panel feed-panel">
-        <div className="panel-header">
-          <h3>📡 Canlı Zincir Üstü İşlem Akışı (Tx Feed)</h3>
-          <span className="live-dot-text">
-            <span className="dot"></span> Gerçek On-Chain Eventler
-          </span>
-        </div>
-        {feed.length === 0 ? (
-          <div className="feed-empty">
-            Son 5000 blokta yeni event taranıyor... Bot runner (runBots.js) çalıştığında
-            işlemler burada canlı akacak.
-          </div>
-        ) : (
-          <div className="feed-list">
-            {feed.map((item) => (
-              <div key={item.txHash} className="feed-row">
-                <span className="feed-round">Tur #{item.roundId}</span>
-                <span className="feed-bot">{getBotName(item.botWallet)}</span>
-                <span
-                  className={`feed-pred ${
-                    item.prediction === "UP" ? "pred-up" : "pred-down"
-                  }`}
-                >
-                  {item.prediction === "UP" ? "▲ UP" : "▼ DOWN"}
-                </span>
-                <a
-                  href={`${EXPLORER}/tx/${item.txHash}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="feed-tx"
-                >
-                  {item.txHash.slice(0, 8)}...{item.txHash.slice(-6)} ↗
-                </a>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <footer className="footer">
-        Powered by Monad Testnet (Chain ID: 10143) • Veriler 3 saniyede bir
-        doğrudan blokzincirden okunur.
-      </footer>
+      <div className={`toast ${toast ? "show" : ""}`} role="status" aria-live="polite">
+        {toast}
+      </div>
     </div>
   );
 }
