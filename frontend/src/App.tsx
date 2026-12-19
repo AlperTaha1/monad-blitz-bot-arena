@@ -18,6 +18,14 @@ interface Bot {
   fanVotes: number;
 }
 
+interface TxFeedItem {
+  txHash: string;
+  roundId: number;
+  botWallet: string;
+  prediction: "UP" | "DOWN";
+  timestamp: number;
+}
+
 const ARENA_ADDRESS = "0xFC5f5C1160db89Ef5a467f46D6591A125F7d9111";
 const RPC_URL = "https://testnet-rpc.monad.xyz";
 const EXPLORER = "https://testnet.monadvision.com";
@@ -31,6 +39,7 @@ const ABI = [
 
 export default function App() {
   const [bots, setBots] = useState<Bot[]>([]);
+  const [feed, setFeed] = useState<TxFeedItem[]>([]);
   const [roundId, setRoundId] = useState<number>(0);
   const [ethPrice, setEthPrice] = useState<string | null>(null);
   const [account, setAccount] = useState<string | null>(null);
@@ -42,9 +51,10 @@ export default function App() {
     try {
       const provider = new ethers.JsonRpcProvider(RPC_URL);
       const contract = new ethers.Contract(ARENA_ADDRESS, ABI, provider);
-      const [rId, botData] = await Promise.all([
+      const [rId, botData, latestBlock] = await Promise.all([
         contract.currentRoundId(),
         contract.getAllBots(),
+        provider.getBlockNumber(),
       ]);
 
       setRoundId(Number(rId));
@@ -62,6 +72,27 @@ export default function App() {
 
       setBots(formatted);
       setLastUpdate(new Date().toLocaleTimeString("tr-TR"));
+
+      // Son 1000 bloktaki gerçek PredictionSubmitted eventlerini çek
+      const fromBlock = Math.max(0, latestBlock - 1000);
+      const events = await contract.queryFilter(
+        contract.filters.PredictionSubmitted(),
+        fromBlock,
+        latestBlock
+      );
+
+      const recentFeed: TxFeedItem[] = events
+        .slice(-10)
+        .reverse()
+        .map((ev: any) => ({
+          txHash: ev.transactionHash,
+          roundId: Number(ev.args[0]),
+          botWallet: ev.args[1],
+          prediction: Number(ev.args[2]) === 1 ? "UP" : "DOWN",
+          timestamp: Number(ev.args[3]),
+        }));
+
+      setFeed(recentFeed);
     } catch (err) {
       console.error("Veri çekme hatası:", err);
     }
@@ -88,6 +119,13 @@ export default function App() {
     }, 3000);
     return () => clearInterval(timer);
   }, [fetchArenaData, fetchPrice]);
+
+  const getBotName = (wallet: string) => {
+    const found = bots.find(
+      (b) => b.wallet.toLowerCase() === wallet.toLowerCase()
+    );
+    return found ? found.name : `${wallet.slice(0, 6)}...`;
+  };
 
   const connectWallet = async () => {
     if (!window.ethereum) {
@@ -203,6 +241,7 @@ export default function App() {
 
       {status && <div className="status-banner">{status}</div>}
 
+      {/* Liderlik Tablosu */}
       <section className="bots-grid">
         {bots.length === 0 ? (
           <div className="empty">Monad Testnet'ten bot verileri yükleniyor...</div>
@@ -260,6 +299,78 @@ export default function App() {
               </div>
             );
           })
+        )}
+      </section>
+
+      {/* Monad vs Ethereum Hız Kıyaslama Barı */}
+      <section className="panel speed-panel">
+        <div className="panel-header">
+          <h3>⚡ Neden Monad? (4 Paralel Bot Tahmini Onay Süresi)</h3>
+          <span className="speed-tag">~12x Daha Hızlı Tur Döngüsü</span>
+        </div>
+        <div className="speed-bars">
+          <div className="bar-group">
+            <div className="bar-label">
+              <span>Monad Testnet (Paralel Yürütme)</span>
+              <span className="bar-time monad">~3.4 sn</span>
+            </div>
+            <div className="bar-track">
+              <div className="bar-fill monad-fill" style={{ width: "8%" }}></div>
+            </div>
+          </div>
+          <div className="bar-group">
+            <div className="bar-label">
+              <span>Ethereum Mainnet (~12 sn/blok × 4 sıra)</span>
+              <span className="bar-time eth">~48 sn</span>
+            </div>
+            <div className="bar-track">
+              <div className="bar-fill eth-fill" style={{ width: "100%" }}></div>
+            </div>
+          </div>
+        </div>
+        <p className="speed-note">
+          Bot Arena gibi her 5-8 saniyede bir tüm botların aynı anda tahmin
+          attığı gerçek zamanlı sistemler yalnızca Monad hızında çalışabilir.
+        </p>
+      </section>
+
+      {/* Canlı İşlem Akışı (Tx Feed) */}
+      <section className="panel feed-panel">
+        <div className="panel-header">
+          <h3>📡 Canlı Zincir Üstü İşlem Akışı (Tx Feed)</h3>
+          <span className="live-dot-text">
+            <span className="dot"></span> Gerçek On-Chain Eventler
+          </span>
+        </div>
+        {feed.length === 0 ? (
+          <div className="feed-empty">
+            Son 1000 blokta henüz yeni tahmin bulunamadı. Botları çalıştırdığında
+            işlemler burada canlı akacak.
+          </div>
+        ) : (
+          <div className="feed-list">
+            {feed.map((item) => (
+              <div key={item.txHash} className="feed-row">
+                <span className="feed-round">Tur #{item.roundId}</span>
+                <span className="feed-bot">{getBotName(item.botWallet)}</span>
+                <span
+                  className={`feed-pred ${
+                    item.prediction === "UP" ? "pred-up" : "pred-down"
+                  }`}
+                >
+                  {item.prediction === "UP" ? "▲ UP" : "▼ DOWN"}
+                </span>
+                <a
+                  href={`${EXPLORER}/tx/${item.txHash}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="feed-tx"
+                >
+                  {item.txHash.slice(0, 8)}...{item.txHash.slice(-6)} ↗
+                </a>
+              </div>
+            ))}
+          </div>
         )}
       </section>
 
