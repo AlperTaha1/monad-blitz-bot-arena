@@ -48,6 +48,12 @@ const provider = new ethers.JsonRpcProvider(RPC_URL, network, {
 });
 const readContract = new ethers.Contract(ARENA_ADDRESS, ABI, provider);
 
+// Ethereum mainnet blok süresini de CANLI ölçmek için (sadece okuma, ETH gerekmez)
+const ethNetwork = ethers.Network.from(1);
+const ethProvider = new ethers.JsonRpcProvider("https://ethereum-rpc.publicnode.com", ethNetwork, {
+  staticNetwork: ethNetwork,
+});
+
 const FEED_SIZE = 8;
 const MAX_SCAN_BLOCKS = 4000; // ilk yüklemede en fazla bu kadar geriye bak
 const MAX_CATCHUP_BLOCKS = 1000;
@@ -56,6 +62,15 @@ let logChunk = 100; // Monad RPC getLogs aralığını sınırlıyor; hata olurs
 // Bir tur = 3 ardışık zincir adımı: turu aç -> botlar tahmin eder -> turu kapat
 const ROUND_STEPS = 3;
 const ETH_BLOCK_SEC = 12;
+
+// Bot gerçekten beceri mi gösteriyor, yoksa yazı-tura bandında mı? (p=0.5 varsayımı, z-skoru)
+function skillSignal(wins: number, n: number) {
+  if (n < 20) return { label: "Örneklem az", tone: "n" as const, z: 0 };
+  const z = (wins - n / 2) / Math.sqrt(n / 4);
+  if (z >= 2) return { label: "Beceri sinyali", tone: "up" as const, z };
+  if (z <= -2) return { label: "Yazı-turadan kötü", tone: "down" as const, z };
+  return { label: "Şans bandında", tone: "n" as const, z };
+}
 
 const short = (a: string, h = 6, t = 4) => `${a.slice(0, h)}…${a.slice(-t)}`;
 
@@ -88,6 +103,7 @@ export default function App() {
   const [lastUpdate, setLastUpdate] = useState<string>("");
   const [rpcMs, setRpcMs] = useState<number | null>(null);
   const [blockTime, setBlockTime] = useState<number | null>(null);
+  const [ethBlockTime, setEthBlockTime] = useState<number | null>(null);
 
   const busy = useRef(false);
   const lastBlock = useRef<number | null>(null);
@@ -173,6 +189,22 @@ export default function App() {
     }
   }, []);
 
+  const measureEthBlockTime = useCallback(async () => {
+    try {
+      const span = 25; // ~5 dk
+      const latest = await ethProvider.getBlockNumber();
+      const [a, b] = await Promise.all([
+        ethProvider.getBlock(latest),
+        ethProvider.getBlock(latest - span),
+      ]);
+      if (a && b && a.timestamp > b.timestamp) {
+        setEthBlockTime((a.timestamp - b.timestamp) / span);
+      }
+    } catch {
+      /* ölçülemezse teorik 12 sn'ye düşer */
+    }
+  }, []);
+
   const fetchArenaData = useCallback(async () => {
     if (busy.current) return; // üst üste binen istekleri engelle
     busy.current = true;
@@ -219,14 +251,17 @@ export default function App() {
 
       await updateFeed(latest);
 
-      if (pollCount.current % 10 === 0) measureBlockTime(latest);
+      if (pollCount.current % 10 === 0) {
+        measureBlockTime(latest);
+        measureEthBlockTime();
+      }
       pollCount.current++;
     } catch (err) {
       console.error("Veri çekme hatası:", err);
     } finally {
       busy.current = false;
     }
-  }, [updateFeed, measureBlockTime]);
+  }, [updateFeed, measureBlockTime, measureEthBlockTime]);
 
   const fetchPrice = useCallback(async () => {
     try {
@@ -312,9 +347,11 @@ export default function App() {
   };
 
   // ---- Hız kıyası: ölçülen blok süresine dayalı ----
-  const ethTotal = ROUND_STEPS * ETH_BLOCK_SEC;
+  const ethBlock = ethBlockTime ?? ETH_BLOCK_SEC;
+  const ethMeasured = ethBlockTime !== null;
+  const ethTotal = ROUND_STEPS * ethBlock;
   const monadTotal = blockTime !== null ? ROUND_STEPS * blockTime : null;
-  const speedup = blockTime !== null ? Math.max(1, Math.round(ETH_BLOCK_SEC / blockTime)) : null;
+  const speedup = blockTime !== null ? Math.max(1, Math.round(ethBlock / blockTime)) : null;
   const monadPct = monadTotal !== null ? Math.max(2, (monadTotal / ethTotal) * 100) : 3;
 
   return (
@@ -428,7 +465,17 @@ export default function App() {
                         </div>
                         <div className="track">
                           <div className="fill" style={{ width: `${winRate}%` }} />
+                          <div className="coin" title="Yazı-tura çizgisi (%50)" />
                         </div>
+                        {(() => {
+                          const sk = skillSignal(bot.wins, bot.totalRounds);
+                          return (
+                            <span className={`skill skill-${sk.tone}`}>
+                              {sk.label}
+                              {bot.totalRounds >= 20 && ` · z=${sk.z.toFixed(1)}`}
+                            </span>
+                          );
+                        })()}
                       </div>
 
                       <div className="cell">
@@ -467,7 +514,9 @@ export default function App() {
               <span className="big-num">{speedup !== null ? `${speedup}×` : "—"}</span>
               <span className="big-cap">
                 {blockTime !== null
-                  ? `Ölçülen blok süresi: ${(blockTime * 1000).toFixed(0)} ms`
+                  ? `Monad ${(blockTime * 1000).toFixed(0)} ms · Ethereum ${ethBlock.toFixed(1)} sn (${
+                      ethMeasured ? "canlı ölçüm" : "teorik"
+                    })`
                   : "Blok süresi ölçülüyor…"}
               </span>
             </div>
@@ -488,7 +537,7 @@ export default function App() {
               <div className="bar-item">
                 <div className="bar-top">
                   <span>Ethereum Mainnet</span>
-                  <span className="t-eth">{ethTotal} sn</span>
+                  <span className="t-eth">{ethTotal.toFixed(0)} sn</span>
                 </div>
                 <div className="track track-lg">
                   <div className="fill fill-eth" style={{ width: "100%" }} />
@@ -497,8 +546,9 @@ export default function App() {
 
               <p className="note">
                 Bir tur 3 ardışık adımdır: turu aç, botlar tahmin et, turu kapat. Her adım en az bir
-                blok bekler. Monad değeri RPC&apos;den canlı ölçülen blok süresinden, Ethereum
-                değeri 12 sn blok süresinden hesaplanır (alt sınır). Runner&apos;daki 6 sn&apos;lik
+                blok bekler. Her iki değer de kendi ağının RPC&apos;sinden canlı ölçülen son blok
+                zaman damgalarının ortalamasıdır (Ethereum mainnet okunur, işlem gönderilmez). Süreler
+                alt sınırdır; gerçek süre ağ yoğunluğuna göre uzar. Runner&apos;daki 6 sn&apos;lik
                 fiyat bekleme süresi dahil değildir.
               </p>
             </div>
