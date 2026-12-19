@@ -39,6 +39,7 @@ const ABI = [
 
 export default function App() {
   const [bots, setBots] = useState<Bot[]>([]);
+  const [allBotsMap, setAllBotsMap] = useState<Record<string, string>>({});
   const [feed, setFeed] = useState<TxFeedItem[]>([]);
   const [roundId, setRoundId] = useState<number>(0);
   const [ethPrice, setEthPrice] = useState<string | null>(null);
@@ -46,20 +47,29 @@ export default function App() {
   const [status, setStatus] = useState<string>("");
   const [votingBot, setVotingBot] = useState<string | null>(null);
   const [lastUpdate, setLastUpdate] = useState<string>("");
+  const [realRoundSpeed, setRealRoundSpeed] = useState<number | null>(null);
+  const [rpcFetchTimeMs, setRpcFetchTimeMs] = useState<number | null>(null);
 
   const fetchArenaData = useCallback(async () => {
     try {
+      const tStart = performance.now();
       const provider = new ethers.JsonRpcProvider(RPC_URL);
       const contract = new ethers.Contract(ARENA_ADDRESS, ABI, provider);
+
       const [rId, botData, latestBlock] = await Promise.all([
         contract.currentRoundId(),
         contract.getAllBots(),
         provider.getBlockNumber(),
       ]);
 
+      setRpcFetchTimeMs(Math.round(performance.now() - tStart));
       setRoundId(Number(rId));
-      const formatted: Bot[] = botData
-        .map((b: any) => ({
+
+      // Tx Feed'de bot isimlerini eşleştirmek için tüm adresleri tut
+      const nameMap: Record<string, string> = {};
+      const allFormatted: Bot[] = botData.map((b: any) => {
+        nameMap[b.wallet.toLowerCase()] = b.name;
+        return {
           name: b.name,
           strategy: b.strategy,
           wallet: b.wallet,
@@ -67,22 +77,49 @@ export default function App() {
           wins: Number(b.wins),
           totalRounds: Number(b.totalRounds),
           fanVotes: Number(b.fanVotes),
-        }))
-        .sort((a: Bot, b: Bot) => b.score - a.score);
+        };
+      });
+      setAllBotsMap(nameMap);
 
-      setBots(formatted);
+      // ÇÖZÜM 1: Aynı isimdeki eski test botlarını temizle!
+      // Her bot isminden sadece EN ÇOK TUR OYNAMIŞ (veya en yüksek skorlu) 1 tanesini göster.
+      const uniqueByName = new Map<string, Bot>();
+      for (const bot of allFormatted) {
+        const existing = uniqueByName.get(bot.name);
+        if (
+          !existing ||
+          bot.totalRounds > existing.totalRounds ||
+          (bot.totalRounds === existing.totalRounds && bot.score > existing.score)
+        ) {
+          uniqueByName.set(bot.name, bot);
+        }
+      }
+
+      const cleanBots = Array.from(uniqueByName.values()).sort(
+        (a, b) => b.score - a.score
+      );
+      setBots(cleanBots);
       setLastUpdate(new Date().toLocaleTimeString("tr-TR"));
 
-      // Son 1000 bloktaki gerçek PredictionSubmitted eventlerini çek
-      const fromBlock = Math.max(0, latestBlock - 1000);
-      const events = await contract.queryFilter(
-        contract.filters.PredictionSubmitted(),
-        fromBlock,
-        latestBlock
-      );
+      // ÇÖZÜM 2: Gerçek PredictionSubmitted eventlerini çek (daha geniş aralık + fallback)
+      let events: any[] = [];
+      const ranges = [5000, 2000, 500];
+      for (const range of ranges) {
+        try {
+          const fromBlock = Math.max(0, latestBlock - range);
+          events = await contract.queryFilter(
+            contract.filters.PredictionSubmitted(),
+            fromBlock,
+            latestBlock
+          );
+          if (events.length > 0) break;
+        } catch {
+          // RPC aralık sınırı verirse bir sonraki daha küçük aralığı dene
+        }
+      }
 
       const recentFeed: TxFeedItem[] = events
-        .slice(-10)
+        .slice(-12)
         .reverse()
         .map((ev: any) => ({
           txHash: ev.transactionHash,
@@ -93,6 +130,26 @@ export default function App() {
         }));
 
       setFeed(recentFeed);
+
+      // ÇÖZÜM 3: Gerçek tur süresini (on-chain timestamp farkından) hesapla
+      if (recentFeed.length >= 2) {
+        const roundTimes = new Map<number, number[]>();
+        for (const item of recentFeed) {
+          if (!roundTimes.has(item.roundId)) roundTimes.set(item.roundId, []);
+          roundTimes.get(item.roundId)!.push(item.timestamp);
+        }
+        const sortedRounds = Array.from(roundTimes.entries()).sort(
+          (a, b) => b[0] - a[0]
+        );
+        if (sortedRounds.length >= 2) {
+          const tNew = Math.max(...sortedRounds[0][1]);
+          const tPrev = Math.max(...sortedRounds[1][1]);
+          const diff = tNew - tPrev;
+          if (diff > 0 && diff < 120) {
+            setRealRoundSpeed(diff);
+          }
+        }
+      }
     } catch (err) {
       console.error("Veri çekme hatası:", err);
     }
@@ -121,15 +178,12 @@ export default function App() {
   }, [fetchArenaData, fetchPrice]);
 
   const getBotName = (wallet: string) => {
-    const found = bots.find(
-      (b) => b.wallet.toLowerCase() === wallet.toLowerCase()
-    );
-    return found ? found.name : `${wallet.slice(0, 6)}...`;
+    return allBotsMap[wallet.toLowerCase()] || `${wallet.slice(0, 6)}...`;
   };
 
   const connectWallet = async () => {
     if (!window.ethereum) {
-      setStatus("MetaMask yüklü değil!");
+      setStatus("MetaMask yüklü değil! Lütfen Chrome'da MetaMask ile aç.");
       return;
     }
     try {
@@ -179,12 +233,21 @@ export default function App() {
       await tx.wait();
       setStatus(`Başarılı! ${botName} için oyun zincire yazıldı.`);
       fetchArenaData();
-    } catch {
-      setStatus("Oy gönderilemedi veya iptal edildi.");
+    } catch (err: any) {
+      if (err?.message?.includes("nonce")) {
+        setStatus("Nonce çakışması: Bot runner aktifken farklı bir MetaMask hesabıyla oy ver.");
+      } else {
+        setStatus("Oy gönderilemedi veya iptal edildi.");
+      }
     } finally {
       setVotingBot(null);
     }
   };
+
+  const monadSeconds = realRoundSpeed ?? 4;
+  const ethSeconds = 48; // 4 blok × 12 sn
+  const monadPercent = Math.min(100, Math.max(8, Math.round((monadSeconds / ethSeconds) * 100)));
+  const speedup = Math.max(1, Math.round(ethSeconds / monadSeconds));
 
   return (
     <div className="container">
@@ -193,7 +256,7 @@ export default function App() {
           <div className="badge">MONAD TESTNET • LIVE ON-CHAIN</div>
           <h1>BOT ARENA</h1>
           <p className="subtitle">
-            4 otonom strateji botu, ETH/USDT fiyat hareketlerini Monad hızında
+            {bots.length || 5} otonom strateji botu, ETH/USDT fiyat hareketlerini Monad hızında
             gerçek zamanlı tahmin ediyor.
           </p>
         </div>
@@ -234,14 +297,16 @@ export default function App() {
           </a>
         </div>
         <div className="stat-card">
-          <span className="stat-label">SON GÜNCELLEME</span>
-          <span className="stat-value small">{lastUpdate || "--:--:--"}</span>
+          <span className="stat-label">RPC YANIT / GÜNCELLEME</span>
+          <span className="stat-value small">
+            {rpcFetchTimeMs ? `${rpcFetchTimeMs} ms` : "--"} • {lastUpdate || "--:--"}
+          </span>
         </div>
       </section>
 
       {status && <div className="status-banner">{status}</div>}
 
-      {/* Liderlik Tablosu */}
+      {/* Liderlik Tablosu (Artık Sadece Benzersiz 5 Bot!) */}
       <section className="bots-grid">
         {bots.length === 0 ? (
           <div className="empty">Monad Testnet'ten bot verileri yükleniyor...</div>
@@ -302,36 +367,36 @@ export default function App() {
         )}
       </section>
 
-      {/* Monad vs Ethereum Hız Kıyaslama Barı */}
+      {/* Gerçek Ölçümlü Monad vs Ethereum Hız Kıyaslama Barı */}
       <section className="panel speed-panel">
         <div className="panel-header">
-          <h3>⚡ Neden Monad? (4 Paralel Bot Tahmini Onay Süresi)</h3>
-          <span className="speed-tag">~12x Daha Hızlı Tur Döngüsü</span>
+          <h3>⚡ Gerçek Zincir Üstü Tur Süresi: Monad vs Ethereum</h3>
+          <span className="speed-tag">
+            {realRoundSpeed ? `Gerçek Ölçüm: ~${speedup}x Daha Hızlı` : `~${speedup}x Daha Hızlı`}
+          </span>
         </div>
         <div className="speed-bars">
           <div className="bar-group">
             <div className="bar-label">
-              <span>Monad Testnet (Paralel Yürütme)</span>
-              <span className="bar-time monad">~3.4 sn</span>
+              <span>
+                Monad Testnet {realRoundSpeed ? "(Son İki Turdan Canlı Ölçüldü)" : "(Hedef Döngü)"}
+              </span>
+              <span className="bar-time monad">{monadSeconds} sn</span>
             </div>
             <div className="bar-track">
-              <div className="bar-fill monad-fill" style={{ width: "8%" }}></div>
+              <div className="bar-fill monad-fill" style={{ width: `${monadPercent}%` }}></div>
             </div>
           </div>
           <div className="bar-group">
             <div className="bar-label">
-              <span>Ethereum Mainnet (~12 sn/blok × 4 sıra)</span>
-              <span className="bar-time eth">~48 sn</span>
+              <span>Ethereum Mainnet (Teorik: 12 sn/blok × 4 ardışık işlem)</span>
+              <span className="bar-time eth">~{ethSeconds} sn</span>
             </div>
             <div className="bar-track">
               <div className="bar-fill eth-fill" style={{ width: "100%" }}></div>
             </div>
           </div>
         </div>
-        <p className="speed-note">
-          Bot Arena gibi her 5-8 saniyede bir tüm botların aynı anda tahmin
-          attığı gerçek zamanlı sistemler yalnızca Monad hızında çalışabilir.
-        </p>
       </section>
 
       {/* Canlı İşlem Akışı (Tx Feed) */}
@@ -344,7 +409,7 @@ export default function App() {
         </div>
         {feed.length === 0 ? (
           <div className="feed-empty">
-            Son 1000 blokta henüz yeni tahmin bulunamadı. Botları çalıştırdığında
+            Son 5000 blokta yeni event taranıyor... Bot runner (runBots.js) çalıştığında
             işlemler burada canlı akacak.
           </div>
         ) : (
