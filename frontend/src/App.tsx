@@ -2,6 +2,22 @@ import { useEffect, useState, useCallback } from "react";
 import { ethers } from "ethers";
 import "./App.css";
 
+declare global {
+  interface Window {
+    ethereum?: any;
+  }
+}
+
+interface Bot {
+  name: string;
+  strategy: string;
+  wallet: string;
+  score: number;
+  wins: number;
+  totalRounds: number;
+  fanVotes: number;
+}
+
 const ARENA_ADDRESS = "0xFC5f5C1160db89Ef5a467f46D6591A125F7d9111";
 const RPC_URL = "https://testnet-rpc.monad.xyz";
 const EXPLORER = "https://testnet.monadvision.com";
@@ -14,15 +30,14 @@ const ABI = [
 ];
 
 export default function App() {
-  const [bots, setBots] = useState([]);
-  const [roundId, setRoundId] = useState(0);
-  const [ethPrice, setEthPrice] = useState(null);
-  const [account, setAccount] = useState(null);
-  const [status, setStatus] = useState("");
-  const [votingBot, setVotingBot] = useState(null);
-  const [lastUpdate, setLastUpdate] = useState("");
+  const [bots, setBots] = useState<Bot[]>([]);
+  const [roundId, setRoundId] = useState<number>(0);
+  const [ethPrice, setEthPrice] = useState<string | null>(null);
+  const [account, setAccount] = useState<string | null>(null);
+  const [status, setStatus] = useState<string>("");
+  const [votingBot, setVotingBot] = useState<string | null>(null);
+  const [lastUpdate, setLastUpdate] = useState<string>("");
 
-  // Monad Testnet'ten canlı veri çek (cüzdan bağlamadan herkes görebilir)
   const fetchArenaData = useCallback(async () => {
     try {
       const provider = new ethers.JsonRpcProvider(RPC_URL);
@@ -33,8 +48,8 @@ export default function App() {
       ]);
 
       setRoundId(Number(rId));
-      const formatted = botData
-        .map((b) => ({
+      const formatted: Bot[] = botData
+        .map((b: any) => ({
           name: b.name,
           strategy: b.strategy,
           wallet: b.wallet,
@@ -43,7 +58,7 @@ export default function App() {
           totalRounds: Number(b.totalRounds),
           fanVotes: Number(b.fanVotes),
         }))
-        .sort((a, b) => b.score - a.score);
+        .sort((a: Bot, b: Bot) => b.score - a.score);
 
       setBots(formatted);
       setLastUpdate(new Date().toLocaleTimeString("tr-TR"));
@@ -52,7 +67,6 @@ export default function App() {
     }
   }, []);
 
-  // Binance'ten canlı ETH/USDT fiyatı
   const fetchPrice = useCallback(async () => {
     try {
       const res = await fetch(
@@ -75,7 +89,6 @@ export default function App() {
     return () => clearInterval(timer);
   }, [fetchArenaData, fetchPrice]);
 
-  // MetaMask Bağla
   const connectWallet = async () => {
     if (!window.ethereum) {
       setStatus("MetaMask yüklü değil!");
@@ -85,14 +98,13 @@ export default function App() {
       const accounts = await window.ethereum.request({
         method: "eth_requestAccounts",
       });
-      // Monad Testnet'e geçiş dene (Chain ID: 10143 -> 0x279f)
       try {
         await window.ethereum.request({
           method: "wallet_switchEthereumChain",
           params: [{ chainId: "0x279f" }],
         });
-      } catch (switchErr) {
-        if (switchErr.code === 4902) {
+      } catch (switchErr: any) {
+        if (switchErr?.code === 4902) {
           await window.ethereum.request({
             method: "wallet_addEthereumChain",
             params: [
@@ -109,13 +121,12 @@ export default function App() {
       }
       setAccount(accounts[0]);
       setStatus("Cüzdan bağlandı! Favori botuna oy verebilirsin.");
-    } catch (err) {
+    } catch {
       setStatus("Bağlantı reddedildi.");
     }
   };
 
-  // On-chain oy ver
-  const handleVote = async (botWallet, botName) => {
+  const handleVote = async (botWallet: string, botName: string) => {
     if (!account) {
       await connectWallet();
       return;
@@ -130,7 +141,7 @@ export default function App() {
       await tx.wait();
       setStatus(`Başarılı! ${botName} için oyun zincire yazıldı.`);
       fetchArenaData();
-    } catch (err) {
+    } catch {
       setStatus("Oy gönderilemedi veya iptal edildi.");
     } finally {
       setVotingBot(null);
@@ -162,7 +173,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Üst Bilgi Kartları */}
       <section className="stats-row">
         <div className="stat-card">
           <span className="stat-label">CANLI ETH/USDT</span>
@@ -193,7 +203,6 @@ export default function App() {
 
       {status && <div className="status-banner">{status}</div>}
 
-      {/* Liderlik Tablosu */}
       <section className="bots-grid">
         {bots.length === 0 ? (
           <div className="empty">Monad Testnet'ten bot verileri yükleniyor...</div>
